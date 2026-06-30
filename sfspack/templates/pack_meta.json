@@ -1,0 +1,7 @@
+{
+  "display_name": "Example Bundle",
+  "author": "YourName",
+  "version": "1.0.0",
+  "description": "Describe what this bundle adds.",
+  "show_icon": true
+}
