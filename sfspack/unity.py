@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PLATFORM_TARGETS = {
@@ -65,12 +66,20 @@ def import_bundle_assets(unity_project_path, bundle, config):
     import_root.mkdir(parents=True, exist_ok=True)
 
     bundle_root = Path(bundle["path"])
-    for src_file in bundle["files"]:
+
+    def _copy_one(src_file):
         src_file = Path(src_file)
         rel = src_file.relative_to(bundle_root)
         dest = import_root / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_file, dest)
+
+    if len(bundle["files"]) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(bundle["files"]))) as pool:
+            list(pool.map(_copy_one, bundle["files"]))
+    else:
+        for src_file in bundle["files"]:
+            _copy_one(src_file)
 
     meta = resolve_pack_metadata(config, bundle)
     (import_root / "_sfspack_meta.json").write_text(json.dumps(meta), encoding="utf-8")
@@ -78,16 +87,20 @@ def import_bundle_assets(unity_project_path, bundle, config):
     return import_root
 
 
-def run_bundle_build(config, bundle, platforms, cache_dir):
-    """Invoke Unity batchmode to build one discovered bundle for each requested platform.
+def run_all_bundle_builds(config, bundles, platforms, cache_dir):
+    """Invoke Unity batchmode ONCE to build every discovered bundle for every requested
+    platform, instead of once per (bundle, platform) pair.
 
-    Returns dict[platform] -> Path to the raw built bundle binary, or None if it wasn't produced.
+    Unity's batchmode startup (project load, package resolution, domain reload) dominates
+    build time far more than the actual asset-bundle compilation does, so the single most
+    impactful optimization is minimizing the number of times Unity is launched at all.
+
+    Returns dict[label] -> dict[platform] -> Path to the raw built bundle binary, or None.
     """
-    bundle_label = bundle["label"]
-    if not bundle.get("files"):
-        # Code-only bundle (e.g. a shader pack shipping only a CodeAssembly): nothing for
-        # Unity to build, the .pack will carry CodeAssembly bytes only.
-        return {}
+    buildable = [b for b in bundles if b.get("files")]
+    results = {b["label"]: {} for b in bundles}
+    if not buildable:
+        return results
 
     unity_exe = resolve_unity_path(config)
     unity_project_path = config.get("unity_project_path")
@@ -97,39 +110,62 @@ def run_bundle_build(config, bundle, platforms, cache_dir):
             "project that contains your assets (see README for editor script setup)."
         )
 
-    import_bundle_assets(unity_project_path, bundle, config)
+    def _import(bundle):
+        return bundle, import_bundle_assets(unity_project_path, bundle, config)
 
-    results = {}
+    if len(buildable) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(buildable))) as pool:
+            imported = list(pool.map(_import, buildable))
+    else:
+        imported = [_import(b) for b in buildable]
+
+    manifest_bundles = []
+    for bundle, import_root in imported:
+        manifest_bundles.append({
+            "label": bundle["label"],
+            "import_prefix": import_root.relative_to(Path(unity_project_path).resolve()).as_posix() + "/",
+        })
+
+    manifest_platforms = []
+    platform_out_dirs = {}
     for platform in platforms:
         target = PLATFORM_TARGETS.get(platform)
         if target is None:
             raise ValueError(f"Unknown platform '{platform}'. Valid: {list(PLATFORM_TARGETS)}")
-
         out_dir = Path(cache_dir) / platform
         out_dir.mkdir(parents=True, exist_ok=True)
+        platform_out_dirs[platform] = out_dir
+        manifest_platforms.append({"target": target, "output_dir": str(out_dir.resolve())})
 
-        env = os.environ.copy()
-        env["SFSPACK_LABEL"] = bundle_label
-        env["SFSPACK_OUTPUT_DIR"] = str(out_dir.resolve())
-        env["SFSPACK_TARGET"] = target
+    manifest_path = Path(cache_dir) / "sfspack_manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_path.write_text(
+        json.dumps({"bundles": manifest_bundles, "platforms": manifest_platforms}),
+        encoding="utf-8",
+    )
 
-        cmd = [
-            unity_exe,
-            "-batchmode", "-nographics", "-quit",
-            "-projectPath", str(Path(unity_project_path).resolve()),
-            "-buildTarget", target,
-            "-executeMethod", EDITOR_SCRIPT_METHOD,
-            "-logFile", str((out_dir / "unity_build.log").resolve()),
-        ]
+    env = os.environ.copy()
+    env["SFSPACK_MANIFEST"] = str(manifest_path.resolve())
 
-        proc = subprocess.run(cmd, env=env)
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"Unity build failed for platform '{platform}' (exit {proc.returncode}). "
-                f"See log: {out_dir / 'unity_build.log'}"
-            )
+    log_path = Path(cache_dir) / "unity_build.log"
+    cmd = [
+        unity_exe,
+        "-batchmode", "-nographics", "-quit",
+        "-projectPath", str(Path(unity_project_path).resolve()),
+        "-executeMethod", EDITOR_SCRIPT_METHOD,
+        "-logFile", str(log_path.resolve()),
+    ]
 
-        bundle_file = out_dir / bundle_label
-        results[platform] = bundle_file if bundle_file.is_file() else None
+    proc = subprocess.run(cmd, env=env)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Unity build failed (exit {proc.returncode}). See log: {log_path}"
+        )
+
+    for bundle in buildable:
+        label = bundle["label"]
+        for platform in platforms:
+            bundle_file = platform_out_dirs[platform] / label
+            results[label][platform] = bundle_file if bundle_file.is_file() else None
 
     return results

@@ -8,6 +8,7 @@ import argparse
 import json
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from . import config as cfg
@@ -91,27 +92,40 @@ def cmd_build(args):
         return 1
 
     failures = 0
-    for bundle in bundles:
+    code_assemblies = {}
+    skip = set()
+    cs_bundles = [b for b in bundles if b.get("cs_files")]
+    if cs_bundles:
+        print(f"Compiling {len(cs_bundles)} CodeAssembly bundle(s) in parallel...")
+        with ThreadPoolExecutor(max_workers=len(cs_bundles)) as pool:
+            future_to_bundle = {
+                pool.submit(csharp.compile_code_assembly, config, bundle, cache_dir): bundle
+                for bundle in cs_bundles
+            }
+            for future in as_completed(future_to_bundle):
+                bundle = future_to_bundle[future]
+                label = bundle["label"]
+                try:
+                    code_assemblies[label] = future.result()
+                    print(f"[{label}] code assembly: {code_assemblies[label]}")
+                except (csharp.CodeAssemblyNotConfigured, RuntimeError) as e:
+                    print(f"[{label}] error: {e}", file=sys.stderr)
+                    failures += 1
+                    skip.add(label)
+
+    buildable_bundles = [b for b in bundles if b["label"] not in skip]
+
+    print(f"\nBuilding all bundle(s)...")
+    try:
+        all_built = unity.run_all_bundle_builds(config, buildable_bundles, platforms, cache_dir)
+    except (unity.UnityNotConfigured, RuntimeError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+    for bundle in buildable_bundles:
         label = bundle["label"]
-        print(f"\n[{label}] building...")
-
-        code_assembly_path = None
-        if bundle.get("cs_files"):
-            print(f"[{label}] compiling {len(bundle['cs_files'])} .cs file(s) into CodeAssembly...")
-            try:
-                code_assembly_path = csharp.compile_code_assembly(config, bundle, cache_dir)
-                print(f"[{label}] code assembly: {code_assembly_path}")
-            except (csharp.CodeAssemblyNotConfigured, RuntimeError) as e:
-                print(f"[{label}] error: {e}", file=sys.stderr)
-                failures += 1
-                continue
-
-        try:
-            built = unity.run_bundle_build(config, bundle, platforms, cache_dir)
-        except (unity.UnityNotConfigured, RuntimeError, ValueError) as e:
-            print(f"[{label}] error: {e}", file=sys.stderr)
-            failures += 1
-            continue
+        code_assembly_path = code_assemblies.get(label)
+        built = all_built.get(label, {})
 
         if not bundle.get("files") and not code_assembly_path:
             print(f"[{label}] error: bundle has no asset files and no .cs files — nothing to build", file=sys.stderr)

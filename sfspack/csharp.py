@@ -94,7 +94,8 @@ def compile_code_assembly(config, bundle, work_dir):
     csproj_path.write_text(csproj_content, encoding="utf-8")
 
     proc = subprocess.run(
-        ["dotnet", "build", str(csproj_path), "-c", "Release", "-o", str(proj_dir / "out")],
+        ["dotnet", "build", str(csproj_path), "-c", "Release", "-o", str(proj_dir / "out"),
+         "--nologo", "-v", "quiet"],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:

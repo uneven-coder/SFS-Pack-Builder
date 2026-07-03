@@ -1,10 +1,9 @@
 // SFS Pack Builder — Unity Editor bridge script.
 // Copy this file into your Unity/Modding Toolkit project under Assets/Editor/.
-// `sfspack build` invokes Unity batchmode with -executeMethod SFSPackBuilder.Editor.BundleBuilder.Build
-// and passes parameters via environment variables (set by the Python CLI):
-//   SFSPACK_LABEL       - asset bundle label to build
-//   SFSPACK_OUTPUT_DIR  - absolute folder to write the built bundle binary into
-//   SFSPACK_TARGET      - Unity BuildTarget enum name (e.g. StandaloneWindows64)
+// `sfspack build` invokes Unity batchmode ONCE (not once per bundle/platform — batchmode
+// startup dominates build time) with -executeMethod SFSPackBuilder.Editor.BundleBuilder.Build,
+// passing a manifest describing every bundle and platform to build in this single session:
+//   SFSPACK_MANIFEST  - absolute path to a JSON manifest (see sfspack/unity.py: run_all_bundle_builds)
 using System;
 using System.IO;
 using System.Linq;
@@ -25,48 +24,74 @@ namespace SFSPackBuilder.Editor
         public string icon_file;
     }
 
+    [Serializable]
+    class ManifestBundle
+    {
+        public string label;
+        public string import_prefix;
+    }
+
+    [Serializable]
+    class ManifestPlatform
+    {
+        public string target;
+        public string output_dir;
+    }
+
+    [Serializable]
+    class Manifest
+    {
+        public ManifestBundle[] bundles;
+        public ManifestPlatform[] platforms;
+    }
+
     public static class BundleBuilder
     {
         public static void Build()
         {
-            string label = Environment.GetEnvironmentVariable("SFSPACK_LABEL");
-            string outputDir = Environment.GetEnvironmentVariable("SFSPACK_OUTPUT_DIR");
-            string targetName = Environment.GetEnvironmentVariable("SFSPACK_TARGET");
+            string manifestPath = Environment.GetEnvironmentVariable("SFSPACK_MANIFEST");
+            if (string.IsNullOrEmpty(manifestPath))
+                throw new Exception("SFSPACK_MANIFEST must be set.");
 
-            if (string.IsNullOrEmpty(label) || string.IsNullOrEmpty(outputDir) || string.IsNullOrEmpty(targetName))
-                throw new Exception("SFSPACK_LABEL, SFSPACK_OUTPUT_DIR and SFSPACK_TARGET must be set.");
+            Manifest manifest = JsonUtility.FromJson<Manifest>(File.ReadAllText(manifestPath));
+            if (manifest == null || manifest.bundles == null || manifest.bundles.Length == 0)
+                throw new Exception("Manifest has no bundles to build.");
 
-            BuildTarget target = (BuildTarget)Enum.Parse(typeof(BuildTarget), targetName);
-
-            Directory.CreateDirectory(outputDir);
-
-            // sfspack copies the bundle's source files into Assets/_SFSPackBuilder/<label>/
-            // before invoking this script (see sfspack/unity.py: import_bundle_assets), since
-            // AssetDatabase only sees assets that already live inside the Unity project.
-            string importPrefix = $"Assets/_SFSPackBuilder/{label}/";
-
-            CreatePackDataAsset(importPrefix, label);
+            // Tag every bundle's assets up front, then refresh/build once — this is what lets
+            // a single BuildAssetBundles() call per platform produce all bundles at once.
+            foreach (ManifestBundle b in manifest.bundles)
+            {
+                CreatePackDataAsset(b.import_prefix, b.label);
+            }
             AssetDatabase.Refresh();
 
-            string[] candidatePaths = AssetDatabase.GetAllAssetPaths()
-                .Where(p => p.Replace('\\', '/').StartsWith(importPrefix, StringComparison.OrdinalIgnoreCase))
-                .Where(p => !p.EndsWith("_sfspack_meta.json", StringComparison.OrdinalIgnoreCase))
-                .ToArray();
-
-            if (candidatePaths.Length == 0)
-                throw new Exception($"No assets found under '{importPrefix}' — nothing to build for bundle '{label}'.");
-
-            foreach (string path in candidatePaths)
+            foreach (ManifestBundle b in manifest.bundles)
             {
-                AssetImporter importer = AssetImporter.GetAtPath(path);
-                if (importer != null)
-                    importer.SetAssetBundleNameAndVariant(label, "");
+                string[] candidatePaths = AssetDatabase.GetAllAssetPaths()
+                    .Where(p => p.Replace('\\', '/').StartsWith(b.import_prefix, StringComparison.OrdinalIgnoreCase))
+                    .Where(p => !p.EndsWith("_sfspack_meta.json", StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+
+                if (candidatePaths.Length == 0)
+                    throw new Exception($"No assets found under '{b.import_prefix}' — nothing to build for bundle '{b.label}'.");
+
+                foreach (string path in candidatePaths)
+                {
+                    AssetImporter importer = AssetImporter.GetAtPath(path);
+                    if (importer != null)
+                        importer.SetAssetBundleNameAndVariant(b.label, "");
+                }
             }
 
-            string relativeOutputPath = GetRelativePath(outputDir);
-            BuildPipeline.BuildAssetBundles(relativeOutputPath, BuildAssetBundleOptions.None, target);
+            foreach (ManifestPlatform p in manifest.platforms)
+            {
+                BuildTarget target = (BuildTarget)Enum.Parse(typeof(BuildTarget), p.target);
+                Directory.CreateDirectory(p.output_dir);
+                string relativeOutputPath = GetRelativePath(p.output_dir);
+                BuildPipeline.BuildAssetBundles(relativeOutputPath, BuildAssetBundleOptions.None, target);
+            }
 
-            // Unity writes <outputDir>/<label> for the bundle itself, plus <label>.manifest
+            // Unity writes <outputDir>/<label> for each bundle, plus <label>.manifest
             // which sfspack ignores (the runtime only ever reads the raw bundle bytes).
         }
 
